@@ -3,6 +3,12 @@ DIR=/data/local/tmp/safepower
 LOG="$DIR/last_trim.log"
 TAG="safepower_trim"
 
+if [ "$1" != "--worker" ]; then
+  setsid sh /data/local/tmp/safepower/sd_trim.sh --worker </dev/null >/dev/null 2>&1 &
+  echo "正在后台执行 SD 卡保养"
+  exit 0
+fi
+
 post_trim() {
   cmd notification post -t "$1" -S inbox \
     --line "$2" \

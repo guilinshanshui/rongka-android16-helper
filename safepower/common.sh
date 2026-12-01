@@ -24,43 +24,13 @@ notify_msg() {
   cmd notification post -t "$TITLE" -S bigtext "$TAG" "$BODY" >/dev/null 2>&1
 }
 
-run_safe_power() {
+exec_safe_power_worker() {
   ACTION_NAME="$1"
   POWER_CMD="$2"
-  CONFIRM_FILE="$DIR/.confirm_${POWER_CMD}"
-  NOW=$(date +%s)
-  PREV=0
+  LOCK_FILE="$DIR/.running"
 
-  if [ -f "$CONFIRM_FILE" ]; then
-    PREV=$(cat "$CONFIRM_FILE" 2>/dev/null)
-    case "$PREV" in
-      ''|*[!0-9]*) PREV=0 ;;
-    esac
-  fi
-
-  DIFF=$((NOW - PREV))
-
-  # 未在 10 秒内二次点击 -> 触发二次确认并退出
-  if [ "$PREV" -eq 0 ] || [ "$DIFF" -gt 10 ] || [ "$DIFF" -lt 0 ]; then
-    echo "$NOW" > "$CONFIRM_FILE"
-    notify_msg "⚠️ 二次确认：${ACTION_NAME}" "为防误触，请在 10 秒内再次点击桌面「${ACTION_NAME}」图标确认执行；不操作将自动取消。"
-    echo "等待二次确认：请在 10 秒内再次点击「${ACTION_NAME}」"
-    (
-      sleep 11
-      if [ -f "$CONFIRM_FILE" ]; then
-        CUR=$(cat "$CONFIRM_FILE" 2>/dev/null)
-        if [ "$CUR" = "$NOW" ]; then
-          rm -f "$CONFIRM_FILE"
-          cmd notification post -t "已取消：${ACTION_NAME}" -S bigtext "$TAG" "超过 10 秒未二次确认，已自动取消${ACTION_NAME}。" >/dev/null 2>&1
-        fi
-      fi
-    ) </dev/null >/dev/null 2>&1 &
-    exit 0
-  fi
-
-  # 10 秒内完成二次确认 -> 正式执行
-  rm -f "$CONFIRM_FILE"
-  echo "=== $(date) ${ACTION_NAME} START ===" > "$LOG"
+  echo "$$" > "$LOCK_FILE"
+  echo "=== $(date) ${ACTION_NAME} START (PID $$) ===" > "$LOG"
 
   notify_steps "${ACTION_NAME} [1/4]" \
     "⏳ 1. 正在动态扫描并停止运行中的第三方应用..." \
@@ -120,6 +90,58 @@ run_safe_power() {
     "SD 卡已彻底落盘，正在${ACTION_NAME}..."
 
   echo "=== $(date) ${ACTION_NAME} EXEC svc power ${POWER_CMD} ===" >> "$LOG"
+  rm -f "$LOCK_FILE"
   sleep 1
   svc power "$POWER_CMD"
+}
+
+run_safe_power() {
+  ACTION_NAME="$1"
+  POWER_CMD="$2"
+  SCRIPT_PATH="$3"
+  MODE="$4"
+
+  if [ "$MODE" = "--worker" ]; then
+    exec_safe_power_worker "$ACTION_NAME" "$POWER_CMD"
+    exit 0
+  fi
+
+  # 防止重复触发：若已有 worker 正在运行则直接提示退出
+  LOCK_FILE="$DIR/.running"
+  if [ -f "$LOCK_FILE" ]; then
+    OLD_PID=$(cat "$LOCK_FILE" 2>/dev/null)
+    if [ -n "$OLD_PID" ] && kill -0 "$OLD_PID" 2>/dev/null; then
+      echo "${ACTION_NAME}正在执行中，请勿重复点击"
+      exit 0
+    fi
+    rm -f "$LOCK_FILE"
+  fi
+
+  CONFIRM_FILE="$DIR/.confirm_${POWER_CMD}"
+  NOW=$(date +%s)
+  PREV=0
+
+  if [ -f "$CONFIRM_FILE" ]; then
+    PREV=$(cat "$CONFIRM_FILE" 2>/dev/null)
+    case "$PREV" in
+      ''|*[!0-9]*) PREV=0 ;;
+    esac
+  fi
+
+  DIFF=$((NOW - PREV))
+
+  # 未在 10 秒内二次点击 -> 触发二次确认并立刻退出（避免触发 Shizuku Shortcuts 5秒超时）
+  if [ "$PREV" -eq 0 ] || [ "$DIFF" -gt 10 ] || [ "$DIFF" -lt 0 ]; then
+    echo "$NOW" > "$CONFIRM_FILE"
+    notify_msg "⚠️ 二次确认：${ACTION_NAME}" "为防误触，请在 10 秒内再次点击桌面「${ACTION_NAME}」图标确认执行；不操作将自动取消。"
+    echo "请在 10 秒内再次点击「${ACTION_NAME}」确认"
+    setsid sh -c "sleep 11; if [ -f '$CONFIRM_FILE' ] && [ \"\$(cat '$CONFIRM_FILE' 2>/dev/null)\" = '$NOW' ]; then rm -f '$CONFIRM_FILE'; cmd notification post -t '已取消：${ACTION_NAME}' -S bigtext '$TAG' '超过 10 秒未二次确认，已自动取消${ACTION_NAME}。' >/dev/null 2>&1; fi" </dev/null >/dev/null 2>&1 &
+    exit 0
+  fi
+
+  # 10 秒内完成二次确认 -> 使用 setsid 脱离 Shizuku Shortcuts 的 5 秒 timeout 限制，后台完整执行
+  rm -f "$CONFIRM_FILE"
+  setsid sh "$SCRIPT_PATH" --worker </dev/null >/dev/null 2>&1 &
+  echo "已确认，正在后台执行${ACTION_NAME}"
+  exit 0
 }
