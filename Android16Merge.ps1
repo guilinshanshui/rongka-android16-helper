@@ -128,6 +128,7 @@ function Get-StorageSnapshot {
     $fsckProcs = @($fsckOutput | Where-Object { $_ -match '\bfsck\.' } | ForEach-Object { $_.Trim() })
 
     $safePowerInstalled = ((Invoke-Adb @('-s', $script:Serial, 'shell', '[ -f /data/local/tmp/safepower/common.sh ] && echo YES || echo NO')).Output -join '').Trim() -eq 'YES'
+    $watchdogMs = ((Invoke-Adb @('-s', $script:Serial, 'shell', 'settings', 'get', 'global', 'system_server_watchdog_timeout_ms')).Output -join '').Trim()
 
     return [pscustomobject]@{
         PersistAdoptable        = $persistAdoptable
@@ -141,6 +142,7 @@ function Get-StorageSnapshot {
         DfLines                 = $dfLines
         FsckProcesses           = $fsckProcs
         SafePowerInstalled      = $safePowerInstalled
+        WatchdogTimeoutMs       = $watchdogMs
     }
 }
 
@@ -425,6 +427,18 @@ function Invoke-Diagnose {
     $spColor = if ($snap.SafePowerInstalled) { 'Green' } else { 'Gray' }
     Write-Host "  手机端安全电源脚本    : $spText" -ForegroundColor $spColor
 
+    $wdVal = $snap.WatchdogTimeoutMs
+    if ($wdVal -match '^\d+$' -and [int]$wdVal -ge 300000) {
+        $wdMin = [math]::Round([double]$wdVal / 60000, 1)
+        Write-Host "  系统看门狗超时保护    : ${wdVal} ms（约 ${wdMin} 分钟，已防 fsck 软重启）" -ForegroundColor Green
+    }
+    elseif ($wdVal -match '^\d+$') {
+        Write-Host "  系统看门狗超时保护    : ${wdVal} ms（较短，建议用菜单 [7] 调至 420000 ms / 7 分钟）" -ForegroundColor Yellow
+    }
+    else {
+        Write-Host '  系统看门狗超时保护    : 默认 60000 ms（60 秒，若意外断电触发 fsck 易反复软重启；可用菜单 [7] 放宽至 7 分钟）' -ForegroundColor Yellow
+    }
+
     if ($snap.FsckProcesses.Count -gt 0) {
         Write-Host ''
         Write-Host '  [重要现场] 检测到底层正在执行文件系统修复进程：' -ForegroundColor Yellow
@@ -546,6 +560,23 @@ function Invoke-Repair {
     }
     else {
         Write-Host '  [OK] persist.sys.adoptable 已是 force_on，无需重复设置。' -ForegroundColor Green
+    }
+
+    # 步骤 2.5：可选配置 Android 16 系统看门狗超时（420000 ms = 7 分钟，防止意外断电触发 fsck.f2fs 时反复软重启）
+    Write-Host ''
+    $curWd = $snap.WatchdogTimeoutMs
+    $wdDisplay = if ($curWd -match '^\d+$') { "${curWd} ms（约 $([math]::Round([double]$curWd/60000, 1)) 分钟）" } else { '默认 60000 ms（60 秒）' }
+    Write-Host "  当前系统看门狗超时 (system_server_watchdog_timeout_ms)：$wdDisplay" -ForegroundColor Cyan
+    Write-Host '  说明：放宽至 7 分钟 (420000 ms) 可在意外断电触发 4-5 分钟 fsck.f2fs 时避免看门狗反复强杀软重启。'
+    $wdChoice = (Read-Host '  输入 7 设为 7 分钟，输入 D 恢复默认 60 秒，直接回车跳过').Trim()
+    if ($wdChoice -eq '7') {
+        Invoke-Adb @('-s', $script:Serial, 'shell', 'settings', 'put', 'global', 'system_server_watchdog_timeout_ms', '420000') | Out-Null
+        $newWd = ((Invoke-Adb @('-s', $script:Serial, 'shell', 'settings', 'get', 'global', 'system_server_watchdog_timeout_ms')).Output -join '').Trim()
+        Write-Host "  [OK] 系统看门狗超时已设为 $newWd ms（7 分钟，重启永久生效）。" -ForegroundColor Green
+    }
+    elseif ($wdChoice -match '^[Dd]$') {
+        Invoke-Adb @('-s', $script:Serial, 'shell', 'settings', 'delete', 'global', 'system_server_watchdog_timeout_ms') | Out-Null
+        Write-Host '  [OK] 已恢复默认看门狗超时（60000 ms / 60 秒）。' -ForegroundColor Green
     }
 
     # 步骤 3：若仍有 unmountable/unmounted 卷，引导安全重启
@@ -807,24 +838,33 @@ for u in $(pm list users 2>/dev/null | sed -n "s/.*UserInfo{\([0-9][0-9]*\):.*/\
 done
 sync
 sleep 2
+DM_MINOR=$(mount 2>/dev/null | sed -n "s|^/dev/block/dm-\([0-9][0-9]*\) on /mnt/expand/.*|\1|p" | head -n 1)
 for pv in $(sm list-volumes private 2>/dev/null | awk "/^private:[0-9]+,[0-9]+[[:space:]]+mounted/ {print \$1}"); do
+  ok=0
   for try in 1 2; do
     sm unmount "$pv" >/dev/null 2>&1
     i=0
     st=""
-    while [ "$i" -lt 6 ]; do
+    mnt=""
+    ckpt=""
+    while [ "$i" -lt 8 ]; do
       st=$(sm list-volumes private 2>/dev/null | awk -v v="$pv" "\$1==v {print \$2}")
-      [ "$st" = "unmounted" ] && break
+      mnt=$(mount 2>/dev/null | grep "/mnt/expand/")
+      if [ -n "$DM_MINOR" ]; then
+        ckpt=$(ps -A -o PID,NAME 2>/dev/null | grep -F "[f2fs_ckpt-254:${DM_MINOR}]")
+      fi
+      if [ "$st" = "unmounted" ] && [ -z "$mnt" ] && [ -z "$ckpt" ]; then
+        ok=1
+        break
+      fi
       sleep 1
       i=$((i+1))
     done
-    [ "$st" = "unmounted" ] && break
-    am kill-all 2>/dev/null; sync; sleep 1
+    [ "$ok" -eq 1 ] && break
+    am kill-all 2>/dev/null; sync; sleep 2
   done
-  echo "UNMOUNT_STATE:$pv=$st"
+  echo "TRUE_UNMOUNT:$pv=$ok (state=$st)"
 done
-sync
-sleep 1
 '@
 
     switch ($sub) {
@@ -838,8 +878,8 @@ sleep 1
         '2' {
             $ok = Read-Host '  确认执行安全重启？输入 Y 继续，回车取消'
             if ($ok -notmatch '^[Yy]$') { return $true }
-            Write-Host '- 正在停应用与分身 -> sync -> 干净卸载 SD 卡私有卷 -> 重启...' -ForegroundColor Yellow
-            $fullCmd = ($pcCleanPowerCmd -replace "`r?`n", "`n") + "svc power reboot`n"
+            Write-Host '- 正在停应用与分身 -> sync -> 内核级真卸载 SD 卡 -> 重启...' -ForegroundColor Yellow
+            $fullCmd = ($pcCleanPowerCmd -replace "`r?`n", "`n") + "sync`nsleep 2`nsvc power reboot`n"
             $res = ($fullCmd | & $script:Adb -s $script:Serial shell sh 2>&1)
             $res | ForEach-Object { Write-Host "  $_" }
             Write-Host '  [OK] 安全重启指令已发送！重启进入锁屏后请静等 15 秒再解锁。' -ForegroundColor Green
@@ -848,8 +888,8 @@ sleep 1
         '3' {
             $ok = Read-Host '  确认执行安全关机？输入 Y 继续，回车取消'
             if ($ok -notmatch '^[Yy]$') { return $true }
-            Write-Host '- 正在停应用与分身 -> sync -> 干净卸载 SD 卡私有卷 -> 关机...' -ForegroundColor Yellow
-            $fullCmd = ($pcCleanPowerCmd -replace "`r?`n", "`n") + "svc power shutdown`n"
+            Write-Host '- 正在停应用与分身 -> sync -> 内核级真卸载 SD 卡 -> 6 秒冷关机刷盘 -> 关机...' -ForegroundColor Yellow
+            $fullCmd = ($pcCleanPowerCmd -replace "`r?`n", "`n") + "sync`nsleep 4`nsync`nsleep 2`nsvc power shutdown`n"
             $res = ($fullCmd | & $script:Adb -s $script:Serial shell sh 2>&1)
             $res | ForEach-Object { Write-Host "  $_" }
             Write-Host '  [OK] 安全关机指令已发送！' -ForegroundColor Green

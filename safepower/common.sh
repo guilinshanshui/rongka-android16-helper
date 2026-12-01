@@ -88,55 +88,78 @@ exec_safe_power_worker() {
     "⬜ 4. 执行系统${ACTION_NAME}" \
     "步骤 3/4：尝试干净卸载 SD 卡..."
 
-  # 3. 动态查找外置融卡私有卷（例如 private:179,2）并执行干净卸载以写入 f2fs CP_UMOUNT_FLAG=1
-  #    若首次卸载偶遇后台复活占用（busy），自动清理后台并重试 1 次
+  # 3. 动态查找外置融卡私有卷（例如 private:179,2）及其对应的 dm-N 内核设备号
+  #    执行干净卸载，并通过内核级三重校验（sm 状态 + /proc/mounts + f2fs_ckpt 内核线程彻底退出）
+  #    确认不是懒卸载 (MNT_DETACH)，确保真正写入 f2fs CP_UMOUNT_FLAG=1
   PVOLS=$(sm list-volumes private 2>/dev/null | awk '/^private:[0-9]+,[0-9]+[[:space:]]+mounted/ {print $1}')
+  DM_MINOR=$(mount 2>/dev/null | sed -n 's|^/dev/block/dm-\([0-9][0-9]*\) on /mnt/expand/.*|\1|p' | head -n 1)
+  echo "  pre-unmount mount: $(mount 2>/dev/null | grep '/mnt/expand/')" >> "$LOG"
+  echo "  pre-unmount f2fs_ckpt: $(ps -A -o PID,NAME 2>/dev/null | grep f2fs_ckpt | tr '\n' ';')" >> "$LOG"
+
   UNMOUNT_STATUS="无已挂载的外置融卡卷"
   if [ -n "$PVOLS" ]; then
     ALL_OK=1
     for pv in $PVOLS; do
       TRY=1
-      STATE=""
+      TRUE_UNMOUNTED=0
       while [ "$TRY" -le 2 ]; do
         echo "  [attempt $TRY] trying sm unmount $pv ..." >> "$LOG"
         UM_OUT=$(sm unmount "$pv" 2>&1)
         echo "  [attempt $TRY] sm unmount $pv out: $UM_OUT" >> "$LOG"
         WAIT_I=0
-        while [ "$WAIT_I" -lt 6 ]; do
+        STATE=""
+        MNT_LEFT=""
+        CKPT_LEFT=""
+        while [ "$WAIT_I" -lt 8 ]; do
           STATE=$(sm list-volumes private 2>/dev/null | awk -v v="$pv" '$1==v {print $2}')
-          if [ "$STATE" = "unmounted" ]; then
+          MNT_LEFT=$(mount 2>/dev/null | grep '/mnt/expand/')
+          if [ -n "$DM_MINOR" ]; then
+            CKPT_LEFT=$(ps -A -o PID,NAME 2>/dev/null | grep -F "[f2fs_ckpt-254:${DM_MINOR}]")
+          else
+            CKPT_LEFT=""
+          fi
+          if [ "$STATE" = "unmounted" ] && [ -z "$MNT_LEFT" ] && [ -z "$CKPT_LEFT" ]; then
+            TRUE_UNMOUNTED=1
             break
           fi
           sleep 1
           WAIT_I=$((WAIT_I + 1))
         done
-        echo "  [attempt $TRY] post-unmount $pv state: $STATE" >> "$LOG"
-        if [ "$STATE" = "unmounted" ]; then
+        echo "  [attempt $TRY] state=$STATE | mnt_left=$( [ -n "$MNT_LEFT" ] && echo YES || echo NO ) | ckpt_left=$( [ -n "$CKPT_LEFT" ] && echo "$CKPT_LEFT" || echo GONE )" >> "$LOG"
+        if [ "$TRUE_UNMOUNTED" -eq 1 ]; then
           break
         fi
         if [ "$TRY" -eq 1 ]; then
-          echo "  first unmount busy/incomplete, killing bg and retrying..." >> "$LOG"
+          echo "  unmount incomplete or lazy-detached, killing bg and retrying..." >> "$LOG"
           am kill-all 2>/dev/null
           sync
-          sleep 1
+          sleep 2
         fi
         TRY=$((TRY + 1))
       done
-      if [ "$STATE" != "unmounted" ]; then
+      if [ "$TRUE_UNMOUNTED" -ne 1 ]; then
         ALL_OK=0
       fi
     done
     if [ "$ALL_OK" -eq 1 ]; then
-      UNMOUNT_STATUS="✅ 3. SD 卡私有卷已干净卸载（已写入干净标志）"
+      UNMOUNT_STATUS="✅ 3. SD 卡内核级真卸载成功（f2fs 线程已退出）"
     else
-      UNMOUNT_STATUS="⚠️ 3. SD 卡被系统占用未卸掉（已完成 sync 落盘）"
+      UNMOUNT_STATUS="⚠️ 3. SD 卡存在残留占用未完全卸载（已落盘）"
     fi
   else
     UNMOUNT_STATUS="✅ 3. 无挂载中的外置融卡卷"
   fi
 
-  sync
-  sleep 1
+  # 冷关机 (shutdown) 会直接切断 SD 卡槽 3.3V 供电，卸载后额外给 SD 卡主控留足 6 秒刷盘时间
+  if [ "$POWER_CMD" = "shutdown" ]; then
+    sync
+    sleep 4
+    sync
+    sleep 2
+  else
+    sync
+    sleep 2
+  fi
   echo "[3/4] Unmount phase done: $UNMOUNT_STATUS" >> "$LOG"
 
   notify_steps "${ACTION_NAME} [4/4]" \
