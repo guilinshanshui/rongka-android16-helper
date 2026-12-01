@@ -124,6 +124,11 @@ function Get-StorageSnapshot {
     $dfOutput = (Invoke-Adb @('-s', $script:Serial, 'shell', 'df', '-h', '/data', '/storage/emulated')).Output
     $dfLines = @($dfOutput | ForEach-Object { $_.Trim() } | Where-Object { $_ -and $_ -notmatch 'No such file|Permission denied' })
 
+    $fsckOutput = (Invoke-Adb @('-s', $script:Serial, 'shell', 'ps', '-A', '-o', 'PID,STAT,TIME,NAME')).Output
+    $fsckProcs = @($fsckOutput | Where-Object { $_ -match '\bfsck\.' } | ForEach-Object { $_.Trim() })
+
+    $safePowerInstalled = ((Invoke-Adb @('-s', $script:Serial, 'shell', '[ -f /data/local/tmp/safepower/common.sh ] && echo YES || echo NO')).Output -join '').Trim() -eq 'YES'
+
     return [pscustomobject]@{
         PersistAdoptable        = $persistAdoptable
         HasAdoptable            = $hasAdoptable
@@ -134,6 +139,8 @@ function Get-StorageSnapshot {
         PrivateExternalVolumes  = $privateExternal
         EmulatedExternalVolumes = $emulatedExternal
         DfLines                 = $dfLines
+        FsckProcesses           = $fsckProcs
+        SafePowerInstalled      = $safePowerInstalled
     }
 }
 
@@ -414,6 +421,16 @@ function Invoke-Diagnose {
         }
     }
 
+    $spText = if ($snap.SafePowerInstalled) { '已部署 (/data/local/tmp/safepower/)' } else { '未部署（可用菜单 [9] 一键部署防脏盘安全关机脚本）' }
+    $spColor = if ($snap.SafePowerInstalled) { 'Green' } else { 'Gray' }
+    Write-Host "  手机端安全电源脚本    : $spText" -ForegroundColor $spColor
+
+    if ($snap.FsckProcesses.Count -gt 0) {
+        Write-Host ''
+        Write-Host '  [重要现场] 检测到底层正在执行文件系统修复进程：' -ForegroundColor Yellow
+        $snap.FsckProcesses | ForEach-Object { Write-Host "    $_" -ForegroundColor Yellow }
+    }
+
     # 智能健康结论
     Write-Host ''
     Write-Host '  诊断结论与建议：' -ForegroundColor Cyan
@@ -426,7 +443,12 @@ function Invoke-Diagnose {
 
     if ($snap.PrivateExternalVolumes.Count -gt 0) {
         foreach ($pv in $snap.PrivateExternalVolumes) {
-            if ($pv.State -ne 'mounted') {
+            if ($pv.State -eq 'checking' -or $snap.FsckProcesses.Count -gt 0) {
+                $issues++
+                Write-Host "  [!] 融卡私有卷 $($pv.Id) 正在执行 fsck.f2fs 自检修复（state=$($pv.State)）！" -ForegroundColor Yellow
+                Write-Host '      请绝对不要强制关机或拔卡！即使期间出现看门狗软重启退回开机动画，也请静等 4-6 分钟，修完会自动挂载恢复！' -ForegroundColor Yellow
+            }
+            elseif ($pv.State -ne 'mounted') {
                 $issues++
                 Write-Host "  [!] 检测到融卡私有卷 $($pv.Id) 当前状态为 $($pv.State)！" -ForegroundColor Red
                 Write-Host '      请勿点击手机上的“格式化”或“忘记”，请立刻运行菜单 [7] 尝试无损挂载/重启恢复。' -ForegroundColor Yellow
@@ -472,6 +494,13 @@ function Invoke-Repair {
         Write-Host '  [错误] 内核未识别到物理 SD 卡（sm list-disks 为空）。' -ForegroundColor Red
         Write-Host '  这通常是冷启动物理接触不良或上电握手失败。请彻底关机后取出卡托，用橡皮擦轻擦 SD 卡金手指再插紧开机。' -ForegroundColor Yellow
         return $false
+    }
+
+    if ($snap.FsckProcesses.Count -gt 0 -or @($snap.PrivateExternalVolumes | Where-Object { $_.State -eq 'checking' }).Count -gt 0) {
+        Write-Host '  [请勿打断] 检测到后台正在运行 fsck.f2fs 扫描修复 SD 卡！' -ForegroundColor Yellow
+        $snap.FsckProcesses | ForEach-Object { Write-Host "    $_" -ForegroundColor Yellow }
+        Write-Host '  此时强行重启或重置 vold 会打断修复导致无限循环。请让手机插着电源静置 4-6 分钟，修完后会自动挂载恢复。' -ForegroundColor Green
+        return $true
     }
 
     $needReboot = $false
@@ -659,6 +688,130 @@ function Invoke-MoveAppsToInternal {
     return ($failCount -eq 0)
 }
 
+function Invoke-DeploySafePower {
+    Write-Section '一键部署手机端「安全关机 / 安全重启 / SD卡保养」脚本'
+    Write-Host '- 正在连接 ADB...'
+    Initialize-Adb
+
+    if (-not (Find-Device)) {
+        Write-Host '[错误] 未找到已授权的 ADB 设备。' -ForegroundColor Red
+        return $false
+    }
+
+    $spDir = Join-Path $script:Root 'safepower'
+    $requiredFiles = @('common.sh', 'safe_shutdown.sh', 'safe_reboot.sh', 'sd_trim.sh', 'shizuku-safepower-backup.json')
+    foreach ($f in $requiredFiles) {
+        if (-not (Test-Path -LiteralPath (Join-Path $spDir $f))) {
+            Write-Host "[错误] 缺少文件：$spDir\$f" -ForegroundColor Red
+            return $false
+        }
+    }
+
+    Write-DeviceSummary ''
+    Write-Host ''
+    Write-Host '- 正在将安全电源脚本推送至手机内部存储 /data/local/tmp/safepower/ ...' -ForegroundColor Cyan
+    Invoke-Adb @('-s', $script:Serial, 'shell', 'mkdir -p /data/local/tmp/safepower') | Out-Null
+
+    foreach ($sh in @('common.sh', 'safe_shutdown.sh', 'safe_reboot.sh', 'sd_trim.sh')) {
+        $localPath = Join-Path $spDir $sh
+        $pushRes = Invoke-Adb @('-s', $script:Serial, 'push', $localPath, "/data/local/tmp/safepower/$sh")
+        if ($pushRes.ExitCode -ne 0) {
+            Write-Host "[错误] 推送 $sh 失败：$($pushRes.Output -join ' ')" -ForegroundColor Red
+            return $false
+        }
+    }
+
+    $chmodRes = Invoke-Adb @('-s', $script:Serial, 'shell', 'chmod 755 /data/local/tmp/safepower/*.sh && sh -n /data/local/tmp/safepower/common.sh && sh -n /data/local/tmp/safepower/safe_shutdown.sh && sh -n /data/local/tmp/safepower/safe_reboot.sh && sh -n /data/local/tmp/safepower/sd_trim.sh && echo SYNTAX_OK')
+    if (($chmodRes.Output -join ' ') -notmatch 'SYNTAX_OK') {
+        Write-Host "[错误] 手机端脚本语法校验失败：$($chmodRes.Output -join ' ')" -ForegroundColor Red
+        return $false
+    }
+    Write-Host '  [OK] 4 个 Shell 脚本部署与语法校验成功（防脏盘预落盘 + 10秒双击二次确认 + 实时分步通知）。' -ForegroundColor Green
+
+    $jsonLocal = Join-Path $spDir 'shizuku-safepower-backup.json'
+    Invoke-Adb @('-s', $script:Serial, 'push', $jsonLocal, '/sdcard/Download/shizuku-safepower-backup.json') | Out-Null
+    Invoke-Adb @('-s', $script:Serial, 'shell', 'am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d file:///sdcard/Download/shizuku-safepower-backup.json >/dev/null 2>&1') | Out-Null
+    Write-Host '  [OK] Shizuku Shortcuts 一键导入配置已推送至 /sdcard/Download/shizuku-safepower-backup.json' -ForegroundColor Green
+
+    # 检查 Shizuku 与 Shizuku Shortcuts 是否已安装
+    $pkgs = (Invoke-Adb @('-s', $script:Serial, 'shell', 'pm list packages --user 0')).Output
+    $hasShizuku = @($pkgs | Where-Object { $_ -match '^package:moe\.shizuku\.privileged\.api$' }).Count -gt 0
+    $hasShortcuts = @($pkgs | Where-Object { $_ -match '^package:com\.yshalsager\.shizukushortcuts$' }).Count -gt 0
+
+    Write-Host ''
+    if ($hasShizuku) {
+        Write-Host '- 检测到已安装 Shizuku，正在授予通知权限并启动 Shizuku 服务...' -ForegroundColor Cyan
+        Invoke-Adb @('-s', $script:Serial, 'shell', 'pm grant moe.shizuku.privileged.api android.permission.POST_NOTIFICATIONS >/dev/null 2>&1') | Out-Null
+        $shizukuDir = ((Invoke-Adb @('-s', $script:Serial, 'shell', 'dirname $(pm path moe.shizuku.privileged.api | sed "s/package://")')).Output -join '').Trim()
+        if ($shizukuDir) {
+            $startRes = Invoke-Adb @('-s', $script:Serial, 'shell', "$shizukuDir/lib/arm64/libshizuku.so")
+            if (($startRes.Output -join ' ') -match 'shizuku_starter exit with 0') {
+                Write-Host '  [OK] Shizuku 服务已成功启动！' -ForegroundColor Green
+            }
+        }
+    }
+    else {
+        Write-Host '  [提示] 手机尚未安装 Shizuku（GitHub: RikkaApps/Shizuku），安装时请加 --user 0 并安装到机身内部存储。' -ForegroundColor Yellow
+    }
+
+    if ($hasShortcuts) {
+        Write-Host '  [OK] 检测到已安装 Shizuku Shortcuts。打开应用 -> 点「恢复」选择 Download/shizuku-safepower-backup.json 即可一键导入并固定到桌面！' -ForegroundColor Green
+    }
+    else {
+        Write-Host '  [提示] 推荐配合开源工具 Shizuku Shortcuts（GitHub: yshalsager/ShizukuShortcuts），安装后点「恢复」导入上述 JSON 即可生成 3 个桌面图标。' -ForegroundColor Yellow
+    }
+
+    return $true
+}
+
+function Invoke-PcSafePower {
+    Write-Section '电脑端一键安全维护（防 f2fs 脏盘）'
+    Write-Host '- 正在连接 ADB...'
+    Initialize-Adb
+
+    if (-not (Find-Device)) {
+        Write-Host '[错误] 未找到已授权的 ADB 设备。' -ForegroundColor Red
+        return $false
+    }
+
+    Write-DeviceSummary ''
+    Write-Host ''
+    Write-Host '  1 - 立即执行 SD 卡 TRIM 保养 + 落盘（sm fstrim + sync，不重启、不删数据）'
+    Write-Host '  2 - 立即执行安全重启（动态停掉全部运行中第三方应用 -> 双次 sync 落盘 -> 重启）'
+    Write-Host '  3 - 立即执行安全关机（动态停掉全部运行中第三方应用 -> 双次 sync 落盘 -> 关机）'
+    Write-Host '  0 - 返回主菜单'
+    $sub = (Read-Host '  请选择').Trim()
+
+    switch ($sub) {
+        '1' {
+            Write-Host '- 正在执行 sm fstrim 与 sync 全量落盘...' -ForegroundColor Cyan
+            $res = Invoke-Adb @('-s', $script:Serial, 'shell', 'sm fstrim && sync && echo TRIM_OK')
+            $res.Output | ForEach-Object { Write-Host "  $_" }
+            Write-Host '  [OK] SD 卡闪存保养与落盘已完成！' -ForegroundColor Green
+            return $true
+        }
+        '2' {
+            $ok = Read-Host '  确认执行安全重启？输入 Y 继续，回车取消'
+            if ($ok -notmatch '^[Yy]$') { return $true }
+            Write-Host '- 正在动态停止运行中的第三方应用并执行双次 sync 落盘...' -ForegroundColor Yellow
+            Invoke-Adb @('-s', $script:Serial, 'shell', 'pm list packages -3 | sed "s/^package://" > /data/local/tmp/.p3; for p in $(ps -A -o ARGS | sed "s/:.*//" | sort -u | grep -Fxf /data/local/tmp/.p3); do case "$p" in moe.shizuku.privileged.api|com.yshalsager.shizukushortcuts|com.motorola.*) continue;; esac; am force-stop --user all "$p" 2>/dev/null; done; rm -f /data/local/tmp/.p3; am kill-all 2>/dev/null; sync; sleep 3; sync; sleep 2; svc power reboot') | Out-Null
+            Write-Host '  [OK] 安全重启指令已发送！重启进入锁屏后请静等 15-20 秒再解锁。' -ForegroundColor Green
+            return $true
+        }
+        '3' {
+            $ok = Read-Host '  确认执行安全关机？输入 Y 继续，回车取消'
+            if ($ok -notmatch '^[Yy]$') { return $true }
+            Write-Host '- 正在动态停止运行中的第三方应用并执行双次 sync 落盘...' -ForegroundColor Yellow
+            Invoke-Adb @('-s', $script:Serial, 'shell', 'pm list packages -3 | sed "s/^package://" > /data/local/tmp/.p3; for p in $(ps -A -o ARGS | sed "s/:.*//" | sort -u | grep -Fxf /data/local/tmp/.p3); do case "$p" in moe.shizuku.privileged.api|com.yshalsager.shizukushortcuts|com.motorola.*) continue;; esac; am force-stop --user all "$p" 2>/dev/null; done; rm -f /data/local/tmp/.p3; am kill-all 2>/dev/null; sync; sleep 3; sync; sleep 2; svc power shutdown') | Out-Null
+            Write-Host '  [OK] 安全关机指令已发送！' -ForegroundColor Green
+            return $true
+        }
+        default {
+            return $true
+        }
+    }
+}
+
 function Show-Menu {
     Clear-Host
     Write-Section 'Android 16 融卡助手（稳定增强版）'
@@ -670,11 +823,13 @@ function Show-Menu {
     Write-Host '  5  - 自定义混合模式 SD 卡比例（10-90%）'
     Write-Host ''
     Write-Host '  [无损维护与急救 - 不清空数据]' -ForegroundColor Green
-    Write-Host '  6  - 只读深度体检（开关、挂载状态、容量、SD 卡应用风险）'
+    Write-Host '  6  - 只读深度体检（开关、挂载、fsck状态、容量、SD卡应用风险）'
     Write-Host '  7  - 一键无损加固 / 急救（永久开启 force_on、尝试在线挂载）'
     Write-Host '  8  - 将 SD 卡上的应用无损迁回手机内部存储'
-    Write-Host '  9  - 打开手机应用管理'
-    Write-Host '  10 - 将 APK 安装至 SD 卡'
+    Write-Host '  9  - 一键部署手机端「安全关机 / 安全重启 / SD卡保养」脚本'
+    Write-Host '  10 - 电脑端一键安全关机 / 安全重启 / SD卡 TRIM 保养'
+    Write-Host '  11 - 打开手机应用管理'
+    Write-Host '  12 - 将 APK 安装至 SD 卡（仅主用户）'
     Write-Host ''
     Write-Host '  0  - 退出'
     Write-Host ''
@@ -746,6 +901,14 @@ try {
                 Read-Host '按回车返回菜单' | Out-Null
             }
             '9' {
+                Invoke-DeploySafePower | Out-Null
+                Read-Host '按回车返回菜单' | Out-Null
+            }
+            '10' {
+                Invoke-PcSafePower | Out-Null
+                Read-Host '按回车返回菜单' | Out-Null
+            }
+            '11' {
                 Initialize-Adb
                 if (Find-Device) {
                     Invoke-Adb @('-s', $script:Serial, 'shell', 'am', 'start', 'com.android.settings/com.android.settings.applications.ManageApplications') | Out-Null
@@ -756,13 +919,13 @@ try {
                 }
                 Read-Host '按回车返回菜单' | Out-Null
             }
-            '10' {
+            '12' {
                 Initialize-Adb
                 if (Find-Device) {
                     $apk = Read-Host '请拖入 APK 或输入完整路径'
                     if (-not [string]::IsNullOrWhiteSpace($apk)) {
                         $apk = $apk.Trim('"')
-                        $result = Invoke-Adb @('-s', $script:Serial, 'install', '-s', '-r', $apk)
+                        $result = Invoke-Adb @('-s', $script:Serial, 'install', '--user', '0', '-s', '-r', $apk)
                         $result.Output | ForEach-Object { Write-Host "  $_" }
                     }
                 }
@@ -775,7 +938,7 @@ try {
                 exit 0
             }
             default {
-                Write-Host '请输入 0-10。' -ForegroundColor Red
+                Write-Host '请输入 0-12。' -ForegroundColor Red
                 Start-Sleep -Seconds 1
             }
         }
