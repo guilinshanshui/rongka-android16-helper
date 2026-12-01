@@ -777,10 +777,43 @@ function Invoke-PcSafePower {
     Write-DeviceSummary ''
     Write-Host ''
     Write-Host '  1 - 立即执行 SD 卡 TRIM 保养 + 落盘（sm fstrim + sync，不重启、不删数据）'
-    Write-Host '  2 - 立即执行安全重启（动态停掉全部运行中第三方应用 -> 双次 sync 落盘 -> 重启）'
-    Write-Host '  3 - 立即执行安全关机（动态停掉全部运行中第三方应用 -> 双次 sync 落盘 -> 关机）'
+    Write-Host '  2 - 立即执行安全重启（停第三方应用 & 分身 -> sync -> sm unmount 写干净标志 -> 重启）'
+    Write-Host '  3 - 立即执行安全关机（停第三方应用 & 分身 -> sync -> sm unmount 写干净标志 -> 关机）'
     Write-Host '  0 - 返回主菜单'
     $sub = (Read-Host '  请选择').Trim()
+
+    $pcCleanPowerCmd = @'
+pm list packages -3 2>/dev/null | sed "s/^package://" > /data/local/tmp/.p3
+for p in $(ps -A -o ARGS 2>/dev/null | sed "s/:.*//" | sort -u | grep -Fxf /data/local/tmp/.p3); do
+  case "$p" in moe.shizuku.privileged.api|com.yshalsager.shizukushortcuts|com.motorola.*) continue;; esac
+  am force-stop --user all "$p" 2>/dev/null
+done
+rm -f /data/local/tmp/.p3
+am kill-all 2>/dev/null
+for u in $(pm list users 2>/dev/null | sed -n "s/.*UserInfo{\([0-9][0-9]*\):.*/\1/p"); do
+  [ "$u" != "0" ] && am stop-user -f "$u" >/dev/null 2>&1
+done
+sync
+sleep 2
+for pv in $(sm list-volumes private 2>/dev/null | awk "/^private:[0-9]+,[0-9]+[[:space:]]+mounted/ {print \$1}"); do
+  for try in 1 2; do
+    sm unmount "$pv" >/dev/null 2>&1
+    i=0
+    st=""
+    while [ "$i" -lt 6 ]; do
+      st=$(sm list-volumes private 2>/dev/null | awk -v v="$pv" "\$1==v {print \$2}")
+      [ "$st" = "unmounted" ] && break
+      sleep 1
+      i=$((i+1))
+    done
+    [ "$st" = "unmounted" ] && break
+    am kill-all 2>/dev/null; sync; sleep 1
+  done
+  echo "UNMOUNT_STATE:$pv=$st"
+done
+sync
+sleep 1
+'@
 
     switch ($sub) {
         '1' {
@@ -793,16 +826,20 @@ function Invoke-PcSafePower {
         '2' {
             $ok = Read-Host '  确认执行安全重启？输入 Y 继续，回车取消'
             if ($ok -notmatch '^[Yy]$') { return $true }
-            Write-Host '- 正在动态停止运行中的第三方应用并执行双次 sync 落盘...' -ForegroundColor Yellow
-            Invoke-Adb @('-s', $script:Serial, 'shell', 'pm list packages -3 | sed "s/^package://" > /data/local/tmp/.p3; for p in $(ps -A -o ARGS | sed "s/:.*//" | sort -u | grep -Fxf /data/local/tmp/.p3); do case "$p" in moe.shizuku.privileged.api|com.yshalsager.shizukushortcuts|com.motorola.*) continue;; esac; am force-stop --user all "$p" 2>/dev/null; done; rm -f /data/local/tmp/.p3; am kill-all 2>/dev/null; sync; sleep 3; sync; sleep 2; svc power reboot') | Out-Null
-            Write-Host '  [OK] 安全重启指令已发送！重启进入锁屏后请静等 15-20 秒再解锁。' -ForegroundColor Green
+            Write-Host '- 正在停应用与分身 -> sync -> 干净卸载 SD 卡私有卷 -> 重启...' -ForegroundColor Yellow
+            $fullCmd = ($pcCleanPowerCmd -replace "`r?`n", "`n") + "svc power reboot`n"
+            $res = ($fullCmd | & $script:Adb -s $script:Serial shell sh 2>&1)
+            $res | ForEach-Object { Write-Host "  $_" }
+            Write-Host '  [OK] 安全重启指令已发送！重启进入锁屏后请静等 15 秒再解锁。' -ForegroundColor Green
             return $true
         }
         '3' {
             $ok = Read-Host '  确认执行安全关机？输入 Y 继续，回车取消'
             if ($ok -notmatch '^[Yy]$') { return $true }
-            Write-Host '- 正在动态停止运行中的第三方应用并执行双次 sync 落盘...' -ForegroundColor Yellow
-            Invoke-Adb @('-s', $script:Serial, 'shell', 'pm list packages -3 | sed "s/^package://" > /data/local/tmp/.p3; for p in $(ps -A -o ARGS | sed "s/:.*//" | sort -u | grep -Fxf /data/local/tmp/.p3); do case "$p" in moe.shizuku.privileged.api|com.yshalsager.shizukushortcuts|com.motorola.*) continue;; esac; am force-stop --user all "$p" 2>/dev/null; done; rm -f /data/local/tmp/.p3; am kill-all 2>/dev/null; sync; sleep 3; sync; sleep 2; svc power shutdown') | Out-Null
+            Write-Host '- 正在停应用与分身 -> sync -> 干净卸载 SD 卡私有卷 -> 关机...' -ForegroundColor Yellow
+            $fullCmd = ($pcCleanPowerCmd -replace "`r?`n", "`n") + "svc power shutdown`n"
+            $res = ($fullCmd | & $script:Adb -s $script:Serial shell sh 2>&1)
+            $res | ForEach-Object { Write-Host "  $_" }
             Write-Host '  [OK] 安全关机指令已发送！' -ForegroundColor Green
             return $true
         }

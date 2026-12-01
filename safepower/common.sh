@@ -33,13 +33,13 @@ exec_safe_power_worker() {
   echo "=== $(date) ${ACTION_NAME} START (PID $$) ===" > "$LOG"
 
   notify_steps "${ACTION_NAME} [1/4]" \
-    "⏳ 1. 正在动态扫描并停止运行中的第三方应用..." \
-    "⬜ 2. 第 1 次全量落盘 (sync)" \
-    "⬜ 3. 第 2 次校验落盘 & f2fs 检查点" \
+    "⏳ 1. 正在停止运行中的第三方应用与分身用户..." \
+    "⬜ 2. 全量落盘 (sync)" \
+    "⬜ 3. 干净卸载 SD 卡私有卷 (写 CP_UMOUNT_FLAG)" \
     "⬜ 4. 执行系统${ACTION_NAME}" \
-    "步骤 1/4：停止运行中的第三方应用..."
+    "步骤 1/4：停止第三方应用与分身..."
 
-  # 使用 ps -A -o ARGS + grep -Fxf 在 0.1 秒内精准筛出所有运行中的第三方应用
+  # 1a. 动态停止所有运行中的第三方应用（含全部分身），跳过 Shizuku 自身与摩托罗拉系统件
   TMP_PKGS="$DIR/.pkgs_3rd"
   pm list packages -3 2>/dev/null | sed 's/^package://' > "$TMP_PKGS"
   TARGETS=$(ps -A -o ARGS 2>/dev/null | sed 's/:.*//' | sort -u | grep -Fxf "$TMP_PKGS")
@@ -54,40 +54,97 @@ exec_safe_power_worker() {
     esac
     am force-stop --user all "$p" 2>/dev/null
     STOPPED=$((STOPPED + 1))
-    echo "  stopped: $p" >> "$LOG"
+    echo "  stopped app: $p" >> "$LOG"
   done
-
   am kill-all 2>/dev/null
-  echo "[1/4] Dynamically stopped $STOPPED running 3rd-party apps + kill-all" >> "$LOG"
+
+  # 1b. 动态停止所有非主用户（如应用分身 900/901/902/903/905），解除对 SD 卡的 FUSE 占用
+  STOPPED_USERS=0
+  SUB_USERS=$(pm list users 2>/dev/null | sed -n 's/.*UserInfo{\([0-9][0-9]*\):.*/\1/p')
+  for u in $SUB_USERS; do
+    if [ "$u" != "0" ]; then
+      am stop-user -f "$u" >> "$LOG" 2>&1
+      STOPPED_USERS=$((STOPPED_USERS + 1))
+      echo "  stopped user: $u" >> "$LOG"
+    fi
+  done
+  echo "[1/4] Stopped $STOPPED apps + $STOPPED_USERS sub-users" >> "$LOG"
 
   notify_steps "${ACTION_NAME} [2/4]" \
-    "✅ 1. 已停止 ${STOPPED} 个运行中的第三方应用（含分身）" \
-    "⏳ 2. 正在第 1 次全量落盘 (sync)..." \
-    "⬜ 3. 第 2 次校验落盘 & f2fs 检查点" \
+    "✅ 1. 已停止 ${STOPPED} 个应用与 ${STOPPED_USERS} 个分身用户" \
+    "⏳ 2. 正在全量落盘 (sync)..." \
+    "⬜ 3. 干净卸载 SD 卡私有卷 (写 CP_UMOUNT_FLAG)" \
     "⬜ 4. 执行系统${ACTION_NAME}" \
     "步骤 2/4：正在把缓存刷入 SD 卡..."
 
   sync
-  sleep 3
-  echo "[2/4] First sync done" >> "$LOG"
+  sleep 2
+  echo "[2/4] Pre-unmount sync done" >> "$LOG"
 
   notify_steps "${ACTION_NAME} [3/4]" \
-    "✅ 1. 已停止 ${STOPPED} 个运行中的第三方应用（含分身）" \
-    "✅ 2. 第 1 次全量落盘完成" \
-    "⏳ 3. 正在第 2 次校验落盘 & 等待 f2fs 检查点..." \
+    "✅ 1. 已停止 ${STOPPED} 个应用与 ${STOPPED_USERS} 个分身用户" \
+    "✅ 2. 全量落盘 (sync) 完成" \
+    "⏳ 3. 正在干净卸载 SD 卡私有卷 (sm unmount)..." \
     "⬜ 4. 执行系统${ACTION_NAME}" \
-    "步骤 3/4：二次落盘与检查点校验..."
+    "步骤 3/4：尝试干净卸载 SD 卡..."
+
+  # 3. 动态查找外置融卡私有卷（例如 private:179,2）并执行干净卸载以写入 f2fs CP_UMOUNT_FLAG=1
+  #    若首次卸载偶遇后台复活占用（busy），自动清理后台并重试 1 次
+  PVOLS=$(sm list-volumes private 2>/dev/null | awk '/^private:[0-9]+,[0-9]+[[:space:]]+mounted/ {print $1}')
+  UNMOUNT_STATUS="无已挂载的外置融卡卷"
+  if [ -n "$PVOLS" ]; then
+    ALL_OK=1
+    for pv in $PVOLS; do
+      TRY=1
+      STATE=""
+      while [ "$TRY" -le 2 ]; do
+        echo "  [attempt $TRY] trying sm unmount $pv ..." >> "$LOG"
+        UM_OUT=$(sm unmount "$pv" 2>&1)
+        echo "  [attempt $TRY] sm unmount $pv out: $UM_OUT" >> "$LOG"
+        WAIT_I=0
+        while [ "$WAIT_I" -lt 6 ]; do
+          STATE=$(sm list-volumes private 2>/dev/null | awk -v v="$pv" '$1==v {print $2}')
+          if [ "$STATE" = "unmounted" ]; then
+            break
+          fi
+          sleep 1
+          WAIT_I=$((WAIT_I + 1))
+        done
+        echo "  [attempt $TRY] post-unmount $pv state: $STATE" >> "$LOG"
+        if [ "$STATE" = "unmounted" ]; then
+          break
+        fi
+        if [ "$TRY" -eq 1 ]; then
+          echo "  first unmount busy/incomplete, killing bg and retrying..." >> "$LOG"
+          am kill-all 2>/dev/null
+          sync
+          sleep 1
+        fi
+        TRY=$((TRY + 1))
+      done
+      if [ "$STATE" != "unmounted" ]; then
+        ALL_OK=0
+      fi
+    done
+    if [ "$ALL_OK" -eq 1 ]; then
+      UNMOUNT_STATUS="✅ 3. SD 卡私有卷已干净卸载（已写入干净标志）"
+    else
+      UNMOUNT_STATUS="⚠️ 3. SD 卡被系统占用未卸掉（已完成 sync 落盘）"
+    fi
+  else
+    UNMOUNT_STATUS="✅ 3. 无挂载中的外置融卡卷"
+  fi
 
   sync
-  sleep 2
-  echo "[3/4] Second sync done" >> "$LOG"
+  sleep 1
+  echo "[3/4] Unmount phase done: $UNMOUNT_STATUS" >> "$LOG"
 
   notify_steps "${ACTION_NAME} [4/4]" \
-    "✅ 1. 已停止 ${STOPPED} 个运行中的第三方应用（含分身）" \
-    "✅ 2. 第 1 次全量落盘完成" \
-    "✅ 3. 第 2 次落盘校验 & f2fs 检查点完成" \
-    "⚡ 4. SD 卡已干净落盘，正在执行${ACTION_NAME}！" \
-    "SD 卡已彻底落盘，正在${ACTION_NAME}..."
+    "✅ 1. 已停止 ${STOPPED} 个应用与 ${STOPPED_USERS} 个分身用户" \
+    "✅ 2. 全量落盘 (sync) 完成" \
+    "$UNMOUNT_STATUS" \
+    "⚡ 4. 正在执行系统${ACTION_NAME}！" \
+    "准备完毕，正在${ACTION_NAME}..."
 
   echo "=== $(date) ${ACTION_NAME} EXEC svc power ${POWER_CMD} ===" >> "$LOG"
   rm -f "$LOCK_FILE"
