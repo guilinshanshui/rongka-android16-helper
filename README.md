@@ -59,13 +59,27 @@
 11. 打开手机应用管理
 12. 将 APK 安装至 SD 卡（仅主用户 `--user 0`）
 
-## 手机桌面「安全关机 / 安全重启 / SD 卡保养」部署指南（免 Root）
+## 手机桌面「安全关机 / 安全重启 / SD 卡保养」部署指南（免 Root 全自动闭环）
 
-1. 在手机内部存储安装开源应用 **[Shizuku](https://github.com/RikkaApps/Shizuku/releases)** 与 **[Shizuku Shortcuts](https://github.com/yshalsager/ShizukuShortcuts/releases)**（多用户/分身手机建议通过 `adb install --user 0 -f` 仅安装到主用户内部存储）。
-2. 连接电脑运行本工具菜单 **`9`**，自动将 `safepower/*.sh` 推送至手机内部存储 `/data/local/tmp/safepower/`，并将 `shizuku-safepower-backup.json` 推送至 `/sdcard/Download/`，同时自动启动 Shizuku 并授予通知权限。
-3. 在手机上打开 **Shizuku Shortcuts** → 授权 Shizuku → 点击 **「恢复」** → 选择 `Download/shizuku-safepower-backup.json`，即可一键导入 **`安全关机`**、**`安全重启`**、**`SD卡保养`**，分别点击 **固定到主屏幕**。
-4. 建议在通知栏长按一次 `Shell` 进度通知，开启横幅弹窗（Pop on screen），执行时每步进度与 10 秒二次确认都会直接浮在屏幕顶部。
-5. 建议在手机上完成一次 Shizuku「无线调试配对」；以后每次重启后，在需要安全关机前打开 Shizuku 点一下「启动」即可免电脑使用。
+1. **安装到主用户机身内部存储**（避免装到 SD 卡或在应用分身里重复安装多个图标）：
+   - 推荐安装开源社区增强版 **[thedjchi/Shizuku](https://github.com/thedjchi/Shizuku/releases)**（支持免 Root 重启连 Wi-Fi 自动唤醒，实测兼容 Android 16）以及 **[Shizuku Shortcuts](https://github.com/yshalsager/ShizukuShortcuts/releases)**；
+   - 建议通过 ADB 仅安装到主用户内部存储：
+     ```powershell
+     .\adb\adb.exe install --user 0 -f shizuku-xxx.apk
+     .\adb\adb.exe install --user 0 -f ShizukuShortcuts-xxx.apk
+     ```
+2. **一键部署脚本与自动授权**：
+   - 连接电脑运行本工具菜单 **`9`**，自动完成：
+     - 将 `safepower/*.sh` 推送至手机内部存储 `/data/local/tmp/safepower/` 并校验语法；
+     - 将 `shizuku-safepower-backup.json` 推送至 `/sdcard/Download/`；
+     - 自动为 Shizuku 授予 `POST_NOTIFICATIONS`、`WRITE_SECURE_SETTINGS` 权限、加入电池优化白名单并启动服务（同时检测系统安全管家是否拦截了开机广播）。
+3. **开启免 Root 开机自动唤醒（仅需配置一次）**：
+   - 在手机自带 **「安全中心 / 手机管家 → 自启动管理」** 中允许 **Shizuku** 自启动（解除厂商 `deviceguard` 对 `BootCompleteReceiver` 的拦截）；
+   - 打开 **Shizuku → 设置**，开启 **「开机时启动（无线调试）/ Start on boot」**，并完成一次「通过无线调试启动 → 配对」（需点开开发者选项里的“使用配对码配对设备”弹窗后下拉通知栏输入 6 位码）。
+   - 配置完成后，以后每次重启只要连上 Wi-Fi，Shizuku 会在后台自动唤醒运行，完全无需手点！
+4. **一键导入并固定 3 个桌面图标**：
+   - 打开 **Shizuku Shortcuts** → 授权 Shizuku → 点击 **「恢复」** → 选择 `Download/shizuku-safepower-backup.json`，即可一键导入 **`安全关机`**、**`安全重启`**、**`SD卡保养`**，分别点击 **固定到主屏幕**。
+   - 建议在通知栏长按一次 `Shell` 进度通知，开启横幅弹窗（Pop on screen），执行时 10 秒二次确认与 `[1/4] → [4/4]` 进度卡片都会直接浮在屏幕顶部。
 
 ## 日常稳定使用与故障急救建议
 

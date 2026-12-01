@@ -740,18 +740,30 @@ function Invoke-DeploySafePower {
 
     Write-Host ''
     if ($hasShizuku) {
-        Write-Host '- 检测到已安装 Shizuku，正在授予通知权限并启动 Shizuku 服务...' -ForegroundColor Cyan
+        Write-Host '- 检测到已安装 Shizuku，正在授予通知/WRITE_SECURE_SETTINGS 权限、加入电池白名单并启动服务...' -ForegroundColor Cyan
         Invoke-Adb @('-s', $script:Serial, 'shell', 'pm grant moe.shizuku.privileged.api android.permission.POST_NOTIFICATIONS >/dev/null 2>&1') | Out-Null
+        Invoke-Adb @('-s', $script:Serial, 'shell', 'pm grant moe.shizuku.privileged.api android.permission.WRITE_SECURE_SETTINGS >/dev/null 2>&1') | Out-Null
+        Invoke-Adb @('-s', $script:Serial, 'shell', 'dumpsys deviceidle whitelist +moe.shizuku.privileged.api >/dev/null 2>&1') | Out-Null
+        Invoke-Adb @('-s', $script:Serial, 'shell', 'cmd appops set moe.shizuku.privileged.api RUN_IN_BACKGROUND allow >/dev/null 2>&1') | Out-Null
+        Invoke-Adb @('-s', $script:Serial, 'shell', 'cmd appops set moe.shizuku.privileged.api RUN_ANY_IN_BACKGROUND allow >/dev/null 2>&1') | Out-Null
+
+        $pkgDump = (Invoke-Adb @('-s', $script:Serial, 'shell', 'dumpsys package moe.shizuku.privileged.api')).Output -join "`n"
+        if ($pkgDump -match 'disabledComponents:[\s\S]*?BootCompleteReceiver') {
+            Write-Host '  [提示] 检测到系统安全管家禁用了 Shizuku 的 BootCompleteReceiver！' -ForegroundColor Yellow
+            Write-Host '         如需重启连 Wi-Fi 全自动唤醒 Shizuku，请在手机「安全中心/手机管家 -> 自启动管理」中允许 Shizuku 自启动。' -ForegroundColor Yellow
+        }
+
         $shizukuDir = ((Invoke-Adb @('-s', $script:Serial, 'shell', 'dirname $(pm path moe.shizuku.privileged.api | sed "s/package://")')).Output -join '').Trim()
         if ($shizukuDir) {
             $startRes = Invoke-Adb @('-s', $script:Serial, 'shell', "$shizukuDir/lib/arm64/libshizuku.so")
             if (($startRes.Output -join ' ') -match 'shizuku_starter exit with 0') {
-                Write-Host '  [OK] Shizuku 服务已成功启动！' -ForegroundColor Green
+                Write-Host '  [OK] Shizuku 服务已成功启动（含 WRITE_SECURE_SETTINGS 与电池优化白名单）！' -ForegroundColor Green
             }
         }
     }
     else {
-        Write-Host '  [提示] 手机尚未安装 Shizuku（GitHub: RikkaApps/Shizuku），安装时请加 --user 0 并安装到机身内部存储。' -ForegroundColor Yellow
+        Write-Host '  [提示] 手机尚未安装 Shizuku。推荐开源免 Root 开机自启分支：GitHub thedjchi/Shizuku（或官方 RikkaApps/Shizuku）。' -ForegroundColor Yellow
+        Write-Host '         多开/分身手机请使用 adb install --user 0 -f 安装，确保仅装在主用户机身内部存储。' -ForegroundColor Yellow
     }
 
     if ($hasShortcuts) {
